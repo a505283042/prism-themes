@@ -130,6 +130,111 @@ class StudioTest(unittest.TestCase):
                     self.assertEqual(plan.sprite_mask,1 if plan.period>=7 else 3)
             finally: SceneTest.doClassCleanups()
 
+    def test_short_names_and_explicit_overrides(self):
+        for name,role,slot,mask,tint in (
+            ("grass_1.day","ground",0,studio.DAY,1),
+            ("bigtree.right.night","tree",0,studio.NIGHT,0),
+            ("tree.left.day","tree",0,studio.DAY,1),
+            ("character.girl.day","character",1,studio.DAY,1),
+            ("character.cat.night","character",2,studio.NIGHT,0)):
+            o=studio.default_options(name)
+            studio.check_options(name,o)
+            self.assertEqual((o["role"],o["slot"],o["variant"],o["periods"],o["lit"]),
+                             (role,slot,int(bool(slot)),mask,tint))
+        o=studio.default_options("character.girl.day@p=night@lit=0@slot=2@variant=3")
+        self.assertEqual((o["periods"],o["lit"],o["slot"],o["variant"]),(16,0,2,3))
+        self.assertEqual(studio.default_options("character.cat@slot=0")["variant"],0)
+        self.assertEqual(studio.default_options("decoration.music")["when"],"playing")
+        self.assertEqual(studio.default_options("decoration.music@when=always")["when"],"always")
+        self.assertEqual(studio.default_options("sky.rain.night")["kind"],"sky.rain-night")
+        self.assertEqual(studio.default_options("sky.snow.day")["kind"],"sky.snow")
+
+    def test_batch_edits_are_atomic_and_preserve_geometry(self):
+        from copy import deepcopy
+        self.skies()
+        self.layer("grass_1.day",(10,100,25,119))
+        self.layer("bigtree.right.day",(50,100,79,129))
+        self.layer("character.girl.day",(100,100,129,129))
+        layers=self.project()
+        layers[5].options.update(motion="path",track=[[0,18,115,1000,255],[1000,22,115,1000,255]],anchor=[500,500])
+        before=[deepcopy(l.options) for l in layers]
+        geometry=[(l.name,l.file,l.bbox,id(l.image)) for l in layers]
+        studio.edit_selected(layers,[5,6],{"periods":studio.NIGHT,"lit":0})
+        self.assertEqual(geometry,[(l.name,l.file,l.bbox,id(l.image)) for l in layers])
+        self.assertEqual(layers[5].options["track"],before[5]["track"])
+        self.assertEqual(layers[5].options["anchor"],before[5]["anchor"])
+        self.assertEqual(layers[5].options["weather"],before[5]["weather"])
+        self.assertEqual(layers[7].options,before[7])
+        snapshot=[deepcopy(l.options) for l in layers]
+        with self.assertRaises(ValueError):studio.edit_selected(layers,[5,0],{"periods":studio.DAY})
+        with self.assertRaises(ValueError):studio.edit_selected(layers,[5,6],{"periods":0})
+        with self.assertRaises(ValueError):studio.edit_selected(layers,[5,7],{"role":"ground"})
+        self.assertEqual([l.options for l in layers],snapshot)
+        studio.edit_selected(layers,[5,6],infer=True)
+        self.assertEqual(layers[5].options,before[5])
+        self.assertEqual(layers[6].options,before[6])
+        studio.edit_selected(layers,[5,6],{"periods":studio.ALL})
+        config=self.root/"scene-settings.json"
+        studio.write_settings(config,layers,"prism.storybook",1,2)
+        new=self.project();studio.apply_settings(config,new)
+        self.assertEqual([l.options for l in new],[l.options for l in layers])
+
+    def test_nine_periods_weather_backgrounds_no_resident_growth(self):
+        from time_axis import AUTHOR,NINE
+        for p in dict.fromkeys(r[2] for r in NINE):
+            self.layer("sky."+p,color=(20,100,150,255))
+        # Distinct skies to verify the four weather/day-night states.
+        colors={"rain.day":(60,70,80,255),"rain.night":(10,20,30,255),
+                "snow.day":(210,220,230,255),"snow.night":(35,45,65,255)}
+        for sky,color in colors.items():self.layer("sky."+sky,color=color)
+        for slot in ("girl","cat"):
+            for phase,col in (("day",(255,0,0,255)),("night",(0,0,255,255))):
+                self.layer(f"character.{slot}.{phase}",(50 if slot=="girl" else 90,200,65 if slot=="girl" else 105,219),color=col)
+        layers=self.project()
+        doc,_,_,worst,_=studio.describe(layers,renderer="2d")
+        no_weather=[l for l in layers if l.options["kind"] not in ("sky.rain","sky.snow","sky.rain-night","sky.snow-night")]
+        self.assertEqual(worst["bytes"],studio.describe(no_weather,renderer="2d")[3]["bytes"])
+        self.assertEqual([l["periods"] for l in doc["layers"]],[127,384,127,384])
+        self.assertEqual(len(doc["weather_sky"]),4)
+        for p in AUTHOR:
+            night=p in ("twilight","night")
+            for w in ("rain","snow"):
+                im=studio.preview(layers,AUTHOR.index(p),studio.WEATHERS.index(w),False)
+                self.assertEqual(im.getpixel((0,0)),colors[w+(".night" if night else ".day")])
+        out=self.root/"prism.storybook";rep=studio.pack(layers,out,renderer="2d")
+        for path in doc["weather_sky"].values():self.assertEqual((out/path).stat().st_size,studio.BG_BYTES)
+        self.assertEqual(rep["peak_expanded_bytes_with_reserve"],worst["bytes"])
+        fw=os.environ.get("PRISM_FIRMWARE_TEST")
+        if fw:
+            import sys
+            sys.path.insert(0,str(Path(fw)/"tests"))
+            from test_theme_scene import SceneTest,Manifest,Plan,Check
+            SceneTest.setUpClass()
+            try:
+                raw=(out/"manifest.json").read_bytes();m=Manifest()
+                self.assertTrue(SceneTest.parse(C.create_string_buffer(raw),len(raw),C.byref(m)))
+                @Check
+                def check(_,path,size):
+                    f=out/path.decode();return f.is_file() and f.stat().st_size==size
+                self.assertTrue(SceneTest.check_assets(C.byref(m),check,None))
+                for minute in range(1440):
+                    for w in (1,4,5):
+                        plan=Plan();self.assertTrue(SceneTest.plan(C.byref(m),minute,w,False,C.byref(plan)))
+                        night=bool(m.night_mask & (1<<plan.period))
+                        expected=m.backgrounds[plan.period].value if w==1 else doc["weather_sky"][("rain" if w==4 else "snow")+("-night" if night else "")].encode()
+                        self.assertEqual(SceneTest.background(C.byref(m),plan.period,w),expected)
+                        self.assertEqual(plan.sprite_mask,10 if night else 5)
+            finally:SceneTest.doClassCleanups()
+
+    def test_optional_weather_background_keeps_five_periods_and_rejects_bad_alpha(self):
+        self.skies();self.layer("sky.rain",color=(60,80,100,255))
+        layers=self.project();doc,_,_,_,states=studio.describe(layers)
+        self.assertEqual(len(states),70)
+        self.assertIn("sky",doc)
+        self.assertEqual(studio.preview(layers,4,4,False).getpixel((0,0)),(60,80,100,255))
+        layers[-1].image.putpixel((0,0),(0,0,0,0))
+        with self.assertRaisesRegex(ValueError,"opaque"):studio.describe(layers)
+
     def test_high_res_position(self):
         self.skies(920);self.layer("girl",(200,400,499,799),size=920)
         layers=self.project(920);_,_,sprites,_,_=studio.describe(layers)

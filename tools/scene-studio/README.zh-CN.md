@@ -1,5 +1,35 @@
-# Prism Scene Studio v0.5
+# Prism Scene Studio v0.7
 Photoshop + AI 视频 → Prism2D / PrismOS schema 2（FakePod S31 460×460）
+
+## v0.7：P1.4.2d.10 短命名、批量编辑、四张天气底图
+
+**推荐直接用短 Photoshop 图层名。** v0.7 自动识别如下约定；不需要在 PS 名称中填写长串参数：
+
+| 素材 | 推荐图层名 |
+|---|---|
+| 01 晨曦 / 02 日出 | sky.dawn / sky.sunrise |
+| 03 上午与 05 午后共用 | sky.morning |
+| 04 正午 | sky.noon |
+| 06 傍晚 / 07 黄昏 | sky.evening / sky.dusk |
+| 08 暮光 / 09 深夜 | sky.twilight / sky.night |
+| 雨天 / 雨夜 | sky.rain.day / sky.rain.night |
+| 雪天 / 雪夜 | sky.snow.day / sky.snow.night |
+| 前景草 1 / 2 / 3 | grass_1.day / grass_2.day / grass_3.day |
+| 夜晚对应草 | grass_1.night / grass_2.night / grass_3.night |
+| 右树、左灌木 | bigtree.right.day / tree.left.day |
+| 夜晚的树、灌木 | bigtree.right.night / tree.left.night |
+| 女孩 | character.girl.day / character.girl.night |
+| 猫咪 | character.cat.day / character.cat.night |
+| 音符 | decoration.music |
+
+- 背景是全画布不透明 PNG；共 12 张（8 张时间底图 + 4 张天气底图）。03/05 共用一张，无需重复复制。全部天空层置于其他精灵之下，PS 原有前后层级由导出清单保留。
+- .day = 晨曦至黄昏 7 个时段，启用时间轴轻微着色；.night = 暮光与深夜 2 个时段，不再着色。这两个快捷掩码按标准九时段的名称定义；自定义时间轴可手动调整掩码。每个角色的昼夜图层必须在 PS 中相邻，女孩槽 1 / 猫咪槽 2，默认变体 1；已有 @slot/@variant/@p/@w/@lit/@role/@when 可覆盖识别值。无需落地阴影；删除原图层或将用途设为 skip。
+- Ctrl / Shift 多选；列表中的「全天 / 白天 / 夜晚」直接只改选中 sprite 的时段，不动着色、动作或天气。「批量设置…」按需统一时段、着色、触发、天气，默认全部保持原值；拒绝混选背景/UI。逐层详细设置仍用「应用单层设置」。
+- 新导入自动识别；同名旧 scene-settings.json 的手工设置仍优先。若需重新识别旧设置，可选中 sprite 后点「按名称识别」并确认，重置角色/时段/天气/触发/着色/槽位到命名规则，但保留动作帧、路径和几何。PSD 和 PNG 不会被修改。
+- 原始长图层名或中文名称只在 Windows 工具及 settings/layers.json 中使用；正式 manifest 的精灵路径仍为 layers/ly-NNN.rgb565a8，坐标、角色、天气等为结构化数据，不会把 Photoshop 长名称传给 ESP32。
+- 雨/雪夜底图由时间轴的夜间标记决定（默认 08/09）。天气底图允许缺省：夜间先选同天气夜图，再选普通雨/雪图，最后回到当前时段背景；白天选普通天气图或当前时段背景。晴、多云、阴、雾仍走时间轴。天气粒子和人物、草木条件不受底图替换影响。预览选择天气即可检查，无须改电脑时钟；天气图可能自带远景光照，前景仍按原条件渲染。
+- 四张天气底图只为 SD 多占 1,692,800 字节（约 1.61 MiB），运行时仍只保留一张 423,200 B RGB565 底图；不提高缓存限额。导出 weather_sky 字段时必须使用 d.10 或更新兼容引擎。仅打包时间轴/前景、不使用天气底图时仍兼容 d.9。
+- 35 项 Python 测试通过，1 项真实 Tk GUI 测试因无显示器跳过；JSX mock 通过。新增打包与 C 选择器交叉验证全天 1440 分钟，校验角色昼夜、四天气底图、缓存不增长、缺图回退及错误素材。Windows GUI、native LVGL 画面和 S31 真机仍需验收。
 
 ## v0.5：P1.4.2d.8 可视化路径动画
 

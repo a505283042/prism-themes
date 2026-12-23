@@ -1,4 +1,4 @@
-"""Prism Scene Studio v0.6: Photoshop layers / video sprite clips -> schema 2.
+"""Prism Scene Studio v0.7: Photoshop layers / video sprite clips -> schema 2.
 Python 3.10+ and Pillow. UI via Tkinter; CLI is usable headlessly.
 """
 from __future__ import annotations
@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from PIL import Image, ImageCms, ImageDraw
 from path_motion import DEFAULT_ANCHOR, validate_track, pose_at
-from time_axis import AUTHOR, LABELS, ALL, FIVE, NINE, old_mask, runtime_mask, choose_axis, validate_axis, at_minute
+from time_axis import AUTHOR, LABELS, ALL, FIVE, NINE, old_mask, runtime_mask, choose_axis, validate_axis, at_minute, author_bit
 
 SIZE = 460
 PERIODS = ("dawn", "morning", "afternoon", "dusk", "night")
@@ -34,7 +34,13 @@ DEFAULT_UI = {
 }
 BG_BYTES=SIZE*SIZE*2
 RESERVE=16*1024
-KINDS=("sprite", "skip")+tuple("sky."+p for p in AUTHOR)+tuple("ui."+s for s in SLOTS)
+WEATHER_SKIES=("rain","snow","rain-night","snow-night")
+SKY_ALIASES={"sky."+w+"."+phase:"sky."+w+("-night" if phase=="night" else "")
+             for w in ("rain","snow") for phase in ("day","night")}
+DAY=ALL ^ (author_bit("twilight") | author_bit("night"))
+NIGHT=ALL ^ DAY
+PERIOD_PRESETS={"全天":ALL,"白天":DAY,"夜晚":NIGHT}
+KINDS=("sprite", "skip")+tuple("sky."+p for p in AUTHOR+WEATHER_SKIES)+tuple("ui."+s for s in SLOTS)
 SET_KEYS={"kind","role","periods","weather","when","motion","travel","cycle_ms","slot","variant"}
 LEGACY_KEYS=SET_KEYS-{"slot","variant"}
 PATH_FIELDS={"track","anchor"}
@@ -46,13 +52,28 @@ def load_json(path):
 def default_options(name):
     bits=name.split("@")
     base=bits[0].strip().lower()
+    base=SKY_ALIASES.get(base,base)
     kind=base if base in KINDS else "skip" if base.startswith(("skip.","skip:")) else "sprite"
     role=next((role for role in ROLES if base==role or base.startswith(role+".")), "landscape")
     opt=dict(kind=kind,role=role,periods=ALL,weather=127,when="always",
              motion="still",travel=0,cycle_ms=0,slot=0,variant=0)
+    # Authoring shorthand only. Original layer name never becomes an asset path.
+    if kind=="sprite":
+        suffix=base.rsplit(".",1)[-1]
+        stem=base.rsplit(".",1)[0] if suffix in ("day","night") else base
+        if suffix=="day":opt.update(periods=DAY,lit=1)
+        elif suffix=="night":opt.update(periods=NIGHT,lit=0)
+        if stem.startswith(("grass_","grass.","grass-")) or stem=="grass":opt["role"]="ground"
+        elif stem.startswith("bigtree."):opt["role"]="tree"
+        actor={"character.girl":1,"character.boy":1,"character.person":1,
+               "character.cat":2,"character.dog":2,"character.pet":2}.get(stem)
+        if actor:opt.update(role="character",slot=actor,variant=1)
+        if stem=="decoration.music":opt.update(role="effect",when="playing")
+    tags=set()
     for bit in bits[1:]:
         key,sep,value=bit.partition("=")
         if not sep: raise ValueError(f"{name}: use @p=dawn+night or @w=clear+cloudy")
+        tags.add(key)
         if key=="p": opt["periods"]=sum(1<<AUTHOR.index(v) for v in set(value.split("+")))
         elif key=="w": opt["weather"]=sum(1<<WEATHERS.index(v) for v in set(value.split("+")))
         elif key=="role": opt["role"]=value
@@ -61,6 +82,9 @@ def default_options(name):
         elif key=="variant": opt["variant"]=int(value)
         elif key=="lit": opt["lit"]=int(value)
         else: raise ValueError(f"{name}: unknown layer tag {key}")
+    if "slot" in tags and opt["slot"]==0 and "variant" not in tags:opt["variant"]=0
+    if "role" in tags and opt["role"]!="character" and not tags.intersection(("slot","variant")):
+        opt.update(slot=0,variant=0)
     return opt
 
 @dataclass
@@ -102,7 +126,7 @@ def add_animation(layers,clip_path,target=None,name=None,fit=True):
     else:
         name=(name or path.parent.name).strip()
         if not name or any(l.name==name for l in layers): raise ValueError("新动画图层名称不能为空或重复。")
-        opts=default_options("character")
+        opts=default_options(name)
         frames=tuple(clip.full_canvas(i) for i in range(len(clip.images)))
         new=Layer(name,path.name,frames[0],clip.bbox,opts,frames,clip.fps,path,False)
         layers.append(new)
@@ -235,6 +259,33 @@ def validate_path_layer(layer,options=None):
     try:validate_track(o["track"],o["anchor"],r-x,b-y)
     except ValueError as e:raise ValueError(f"{layer.name}: {e}") from e
 
+def edit_selected(layers,indices,changes=None,*,infer=False):
+    """Update selected sprites atomically, without touching coordinates, clips or paths.
+    Explicit name recognition re-applies only authoring properties, not motion.
+    """
+    indices=list(dict.fromkeys(indices))
+    if not indices:raise ValueError("请先选择图层。")
+    if any(type(i)!=int or not 0<=i<len(layers) for i in indices):
+        raise ValueError("无效图层选择。")
+    changes=dict(changes or {})
+    allowed={"periods","weather","lit","when","role","slot","variant"}
+    if set(changes)-allowed:raise ValueError("批量编辑不允许修改位置、用途或动画。")
+    pending=[]
+    for i in indices:
+        l=layers[i]
+        if l.options["kind"]!="sprite":raise ValueError("批量编辑仅支持 sprite；请取消选中背景/UI。")
+        o=deepcopy(l.options)
+        if infer:
+            inferred=default_options(l.name)
+            if inferred["kind"]!="sprite":raise ValueError(f"{l.name}: 名称不是 sprite。")
+            for k in allowed:
+                if k=="lit":o[k]=inferred.get(k,0)
+                else:o[k]=inferred[k]
+        o.update(changes)
+        check_options(l.name,o);validate_path_layer(l,o)
+        pending.append((l,o))
+    for l,o in pending:l.options=o
+
 def validate_ui(ui):
     for slot in SLOTS:
         x,y,w,h=ui[slot]
@@ -262,7 +313,7 @@ def describe(layers,theme="prism.storybook",version=1,cache=2,colors=None,render
     if type(cache)!=int or cache not in (1,2,3): raise ValueError("Cache must be 1, 2 or 3 MiB")
     if renderer not in RENDERERS:raise ValueError("Unknown renderer")
     rows=choose_axis(layers,axis)
-    ui=deepcopy(DEFAULT_UI); skies={}; sprites=[]; seen_ui=set(); first_sprite=None
+    ui=deepcopy(DEFAULT_UI); skies={}; weather_skies={}; sprites=[]; seen_ui=set(); first_sprite=None
     if colors:
         for k,v in colors.items():
             if k not in DEFAULT_UI or k in SLOTS or type(v)!=int or not 0<=v<=0xffffff:
@@ -276,11 +327,12 @@ def describe(layers,theme="prism.storybook",version=1,cache=2,colors=None,render
         if l.frames and kind!="sprite": raise ValueError("Animation can only be used as a sprite")
         if kind.startswith("sky."):
             p=kind[4:]
-            if p in skies: raise ValueError(f"Duplicate sky slot: {p}")
+            dest=weather_skies if p in WEATHER_SKIES else skies
+            if p in dest: raise ValueError(f"Duplicate sky slot: {p}")
             if first_sprite is not None: raise ValueError(f"{l.name}: all skies must be behind every sprite in Photoshop")
             if l.image.getchannel("A").getextrema()!=(255,255):
                 raise ValueError(f"{l.name}: sky must be fully opaque, cover entire canvas")
-            skies[p]=l
+            dest[p]=l
         elif kind.startswith("ui."):
             slot=kind[3:]
             if slot in seen_ui: raise ValueError(f"Duplicate UI guide: {slot}")
@@ -363,6 +415,9 @@ def describe(layers,theme="prism.storybook",version=1,cache=2,colors=None,render
         manifest["timeline"]=[[start,paths[sky],rgb,amount,night]
                               for _,start,sky,rgb,amount,night in rows]
         skies=assets
+    if weather_skies:
+        manifest["weather_sky"]={p:f"backgrounds/bg-{p}.rgb565" for p in weather_skies}
+        skies.update(weather_skies)
     raw=json.dumps(manifest,ensure_ascii=True,separators=(",",":")).encode("ascii")
     if len(raw)+1>16384: raise ValueError("Manifest exceeds engine 16 KiB")
     return manifest,skies,sprites,worst,states
@@ -422,6 +477,14 @@ def preview(layers,period,weather,playing,show_guides=False,elapsed_ms=0,choices
     row=next((r for r in choose_axis(layers,axis) if r[0]==name),None)
     source=row[2] if row else name
     base=next((l.image for l in layers if l.options["kind"]=="sky."+source),None)
+    if WEATHERS[weather] in ("rain","snow"):
+        w=WEATHERS[weather]
+        # At night prefer the dedicated weather sky, then the ordinary weather
+        # sky, then the original time background (same priority as C).
+        candidates=(w+"-night",w) if row and row[5] else (w,)
+        for k in candidates:
+            override=next((l.image for l in layers if l.options["kind"]=="sky."+k),None)
+            if override is not None:base=override;break
     im=base.copy() if base else Image.new("RGBA",(SIZE,SIZE),(80,90,105,255))
     for l in layers:
         o=l.options
@@ -474,7 +537,7 @@ def launch_gui():
     import tkinter as tk
     from tkinter import ttk, filedialog, messagebox
     from PIL import ImageTk
-    root=tk.Tk(); root.title("Prism Scene Studio v0.6 — 场景与路径动画编辑器")
+    root=tk.Tk(); root.title("Prism Scene Studio v0.7 — 场景与路径动画编辑器")
     root.geometry("1160x820"); root.minsize(1030,700)
     state={"layers":[],"project":None,"selected":None,"photo":None,"colors":{},"axis":None}
     theme=tk.StringVar(value="prism.storybook")
@@ -533,10 +596,18 @@ def launch_gui():
             elif not for_path:
                 raise ValueError("请先点击「路径动画」创建关键帧。")
         return opt
+    def selected_indices():return tuple(int(i) for i in tree.selection())
+    def single_selection():
+        ids=selected_indices()
+        if len(ids)!=1:raise ValueError("请选择单个图层。多选请使用批量设置。")
+        return ids[0]
     def show_layer():
         selection=tree.selection()
-        if not selection: return
-        n=int(selection[0]); state["selected"]=n
+        selection_summary.set(f"已选 {len(selection)} 层" if selection else "未选择图层")
+        if not selection:
+            state["selected"]=None;selected_name.set("请选择图层");bbox_text.set("");return
+        focus=tree.focus()
+        n=int(focus if focus in selection else selection[0]); state["selected"]=n
         l=state["layers"][n]; o=l.options
         selected_name.set(l.name)
         bbox_text.set("空图层" if l.bbox is None else
@@ -551,23 +622,54 @@ def launch_gui():
         for i,v in enumerate(weathers):v.set(bool(o["weather"]&(1<<i)))
     def update_row(i):
         l=state["layers"][i]; o=l.options
-        tree.item(str(i),values=(i,l.name,o["kind"]+(" · path" if o["motion"]=="path" else "")))
+        tree.item(str(i),values=row_values(i))
+    def row_values(i):
+        l=state["layers"][i];o=l.options
+        label=next((name for name,mask in PERIOD_PRESETS.items() if mask==o["periods"]),"自定义")
+        tags=" · path" if o["motion"]=="path" else ""
+        return (i,l.name,o["kind"]+tags,label if o["kind"]=="sprite" else "—")
     def fill_rows():
         tree.delete(*tree.get_children()); state["selected"]=None
         for i in reversed(range(len(state["layers"]))):
             l=state["layers"][i]
-            tree.insert("","end",iid=str(i),values=(i,l.name,l.options["kind"]+(" · path" if l.options["motion"]=="path" else "")))
+            tree.insert("","end",iid=str(i),values=row_values(i))
         if len(state["layers"]):
             i=str(len(state["layers"])-1); tree.selection_set(i); tree.focus(i);show_layer()
     def apply():
-        n=state["selected"]
-        if n is None:return
+        n=single_selection()
         l=state["layers"][n]; o=settings_from_controls(); check_options(l.name,o);validate_path_layer(l,o)
         l.options=o;update_row(n);refresh_preview()
+    def batch_change(changes=None,infer=False):
+        ids=selected_indices()
+        edit_selected(state["layers"],ids,changes,infer=infer)
+        for i in ids:update_row(i)
+        show_layer();refresh_preview()
+    def infer_selected():
+        if not messagebox.askyesno("按名称识别","重新识别所选图层的角色、时段、天气、着色和触发条件？\n现有动作、路径、尺寸及 Z 顺序保持不变。",parent=root):return
+        batch_change(infer=True)
+    def batch_dialog():
+        ids=selected_indices()
+        if not ids or any(state["layers"][i].options["kind"]!="sprite" for i in ids):
+            raise ValueError("请选择一个或多个 sprite 图层。")
+        win=tk.Toplevel(root);win.title(f"批量设置 · {len(ids)} 层");win.transient(root);win.grab_set()
+        fields=(("时段","periods",PERIOD_PRESETS),
+                ("随时间轴着色","lit",{"启用":1,"关闭":0}),
+                ("触发","when",{"始终":"always","播放中":"playing"}),
+                ("天气","weather",{"全部":127,**{n:1<<i for i,n in enumerate(WEATHER_LABELS)}}))
+        selections=[]
+        for row,(label,key,mapping) in enumerate(fields):
+            var=tk.StringVar(win,value="保持原值")
+            ttk.Label(win,text=label).grid(row=row,column=0,padx=8,pady=5,sticky="w")
+            ttk.Combobox(win,textvariable=var,values=("保持原值",*mapping),state="readonly",width=18).grid(row=row,column=1,padx=8,pady=5)
+            selections.append((key,mapping,var))
+        def commit():
+            changes={key:mapping[var.get()] for key,mapping,var in selections if var.get()!="保持原值"}
+            batch_change(changes);win.destroy()
+        ttk.Button(win,text="应用所选字段",command=guard(commit)).grid(row=len(fields),column=0,padx=8,pady=8)
+        ttk.Button(win,text="取消",command=win.destroy).grid(row=len(fields),column=1,padx=8,pady=8)
     def path_editor():
         from path_editor import launch as launch_path
-        n=state["selected"]
-        if n is None:raise ValueError("先选择独立 sprite 图层。")
+        n=single_selection()
         l=state["layers"][n]
         opt=settings_from_controls(for_path=True)
         if opt["kind"]!="sprite" or not l.bbox:raise ValueError("请选择有透明像素边界的独立 sprite。")
@@ -600,7 +702,7 @@ def launch_gui():
         fill_rows();refresh_preview()
     def save_config():
         if not state["layers"]:raise ValueError("先打开 layers.json")
-        apply()
+        if len(selected_indices())==1:apply()
         p=filedialog.asksaveasfilename(title="保存可重复使用的场景设置",defaultextension=".json",
                                       initialfile="scene-settings.json",initialdir=state["project"].parent)
         if not p:return
@@ -608,7 +710,8 @@ def launch_gui():
         status.set("设置已保存。下一版 PSD 相同图层名称可复用。")
     def build():
         if not state["layers"]:raise ValueError("先打开 layers.json")
-        apply(); t,v,c,colors,r,axis=current_params()
+        if len(selected_indices())==1:apply()
+        t,v,c,colors,r,axis=current_params()
         describe(state["layers"],t,v,c,colors,r,axis)
         p=filedialog.askdirectory(title="选择输出父目录（新建主题文件夹，不覆盖旧包）")
         if not p:return
@@ -662,6 +765,7 @@ def launch_gui():
     def import_clip(path=None, captured=None):
         if not state["project"]:raise ValueError("先打开 Photoshop 场景 layers.json；单独转换请使用视频工具。")
         if path is None:
+            if len(selected_indices())>1:raise ValueError("导入动画请只选择一个目标图层。")
             path=filedialog.askopenfilename(title="打开动画 clip.json",filetypes=[("Prism 动画","clip.json"),("JSON","*.json")])
         if not path:return
         n=state["selected"] if captured is None else next((i for i,l in enumerate(state["layers"]) if l.name==captured),None)
@@ -685,6 +789,7 @@ def launch_gui():
         refresh_preview()
     def video_tool():
         from animation_gui import launch
+        if len(selected_indices())>1:raise ValueError("视频转动画请只选择一个目标图层。")
         box=(0,0,460,460)
         capture=None
         n=state["selected"]
@@ -697,8 +802,8 @@ def launch_gui():
 
     def reference_tool():
         from reference import launch
-        n=state["selected"]
-        if not state["project"] or n is None:
+        n=single_selection()
+        if not state["project"]:
             raise ValueError("请先打开 PS 导出目录并选中需要生成动画的图层。")
         l=state["layers"][n]
         if l.options["kind"]!="sprite" or not (l.source_bbox or l.bbox):
@@ -723,14 +828,21 @@ def launch_gui():
     ttk.Combobox(bar,textvariable=renderer,values=RENDERERS,width=5,state="readonly").pack(side="left",padx=3)
     body=ttk.Panedwindow(root,orient="horizontal");body.pack(fill="both",expand=True,padx=8,pady=4)
     left=ttk.Frame(body,padding=4);right=ttk.Frame(body,padding=4);body.add(left,weight=1);body.add(right,weight=1)
-    ttk.Label(left,text="PS 图层（顶部为最前景，顺序按原稿保留）").pack(anchor="w")
+    ttk.Label(left,text="PS 图层（顶部为最前景；Ctrl / Shift 多选）").pack(anchor="w")
     table=ttk.Frame(left);table.pack(fill="both",expand=True)
-    tree=ttk.Treeview(table,columns=("z","name","kind"),show="headings",selectmode="browse",height=10)
-    for key,txt,width in (("z","Z",38),("name","图层名称",220),("kind","用途",126)):
+    tree=ttk.Treeview(table,columns=("z","name","kind","period"),show="headings",selectmode="extended",height=10)
+    for key,txt,width in (("z","Z",38),("name","图层名称",190),("kind","用途",100),("period","时段",65)):
         tree.heading(key,text=txt);tree.column(key,width=width,stretch=(key=="name"))
     sy=ttk.Scrollbar(table,orient="vertical",command=tree.yview);tree.configure(yscrollcommand=sy.set)
     tree.pack(side="left",fill="both",expand=True);sy.pack(side="right",fill="y")
     tree.bind("<<TreeviewSelect>>",lambda _:show_layer())
+    selection_summary=tk.StringVar(value="未选择图层")
+    batchbar=ttk.Frame(left);batchbar.pack(fill="x",pady=3)
+    ttk.Label(batchbar,textvariable=selection_summary).pack(side="left",padx=(0,5))
+    for label,mask in PERIOD_PRESETS.items():
+        ttk.Button(batchbar,text=label,width=5,command=guard(lambda m=mask:batch_change({"periods":m}))).pack(side="left",padx=1)
+    ttk.Button(batchbar,text="批量设置…",command=guard(batch_dialog)).pack(side="left",padx=2)
+    ttk.Button(batchbar,text="按名称识别",command=guard(infer_selected)).pack(side="left",padx=2)
     selected_name=tk.StringVar(value="请选择图层");bbox_text=tk.StringVar(value="")
     ttk.Label(left,textvariable=selected_name,wraplength=550).pack(anchor="w",pady=(7,0))
     ttk.Label(left,textvariable=bbox_text).pack(anchor="w")
@@ -751,7 +863,7 @@ def launch_gui():
         group=ttk.Labelframe(left,text=heading);group.pack(fill="x",pady=3)
         for i,(label,var) in enumerate(zip(labels,vars_)):ttk.Checkbutton(group,text=label,variable=var).grid(row=i//5,column=i%5,sticky="w")
     layer_actions=ttk.Frame(left);layer_actions.pack(fill="x",pady=5)
-    ttk.Button(layer_actions,text="应用图层设置",command=guard(apply)).pack(side="left",fill="x",expand=True,padx=(0,4))
+    ttk.Button(layer_actions,text="应用单层设置",command=guard(apply)).pack(side="left",fill="x",expand=True,padx=(0,4))
     ttk.Button(layer_actions,text="路径动画…",command=guard(path_editor)).pack(side="left",fill="x",expand=True)
     ttk.Label(right,text="460×460 精灵帧预览（无引擎粒子和实际字体）").pack(anchor="w")
     controls=ttk.Frame(right);controls.pack(fill="x",pady=5)

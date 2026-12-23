@@ -53,5 +53,5 @@ def runtime_mask(mask,rows):
     return sum(1<<i for i,r in enumerate(rows) if mask & author_bit(r[0]))
 
 def choose_axis(layers,rows=None):
-    skies={l.options["kind"][4:] for l in layers if l.options["kind"].startswith("sky.")}
+    skies={l.options["kind"][4:] for l in layers if l.options["kind"].startswith("sky.") and l.options["kind"][4:] in AUTHOR}
     return validate_axis(rows if rows is not None else default_axis(skies))

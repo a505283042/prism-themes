@@ -26,3 +26,6 @@ P1.3.3.0d：仓库初始化，不包含可安装主题、外部代码加载实�
 普通 APP 默认保留布局；L2 缺失回退 L1，L1 不可用回退系统默认组件，L3 不兼容回退 APP 默认 View，主题加载失败回退内置 FLUX。未适配的 APP 保持原界面。外部可执行内容未经可信来源、版本、权限和完整性验证不得加载。
 
 参考：[PrismOS 开发计划](https://github.com/a505283042/PrismOS/blob/main/docs/DEVELOPMENT_PLAN.zh-CN.md)（第 5.1、13、14 章）。仓库当前仅为文档和目录脚手架；不存在可供设备安装的包，也不承诺现有 APP 已支持 Prism UI。
+
+## P1.4.2d.9 工具开发分支
+Prism Scene Studio v0.6 源码位于 [tools/scene-studio](tools/scene-studio/README.zh-CN.md)。支持 Photoshop 图层、H3 动画素材、路径精灵、9 个可配置时段及 03 上午/05 午后共享背景。需要 PrismOS 同阶段场景引擎；不含用户私有手绘素材、发布包或 S31 实机验收结论。
